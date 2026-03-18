@@ -1,0 +1,8 @@
+# Blog generator dependencies to add to requirements.txt:
+# pydantic>=2.0.0
+# langchain-community>=0.0.20
+#
+# To install:
+# pip install pydantic==2.0.0 langchain-community==0.0.20
+
+# Note: requests is likely already installed

@@ -1,0 +1,1353 @@
+from rest_framework import viewsets, status
+from rest_framework.decorators import action, api_view, authentication_classes, permission_classes
+from rest_framework.response import Response
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.authentication import SessionAuthentication
+from django.utils import timezone
+from django.shortcuts import get_object_or_404
+from django.db.models import F
+from django.utils.decorators import method_decorator
+from django.views.decorators.csrf import csrf_exempt
+from payments.models import Project
+from aio_backend.middleware.firebase_auth import FirebaseAuthentication
+from .models import PluginConnection, ImplementationHistory, ImplementationTemplate
+from .serializers import (
+    PluginConnectionSerializer,
+    ImplementationHistorySerializer,
+    ImplementationTemplateSerializer,
+)
+from .wordpress_service import WordPressService, WordPressAPIError
+
+import logging
+logger = logging.getLogger(__name__)
+
+
+@method_decorator(csrf_exempt, name='dispatch')
+class PluginConnectionViewSet(viewsets.ModelViewSet):
+    """
+    Handles WordPress plugin connection for a project.
+    Used by Flutter mobile app.
+    """
+
+    queryset = PluginConnection.objects.all()
+    serializer_class = PluginConnectionSerializer
+
+    # ✅ VERY IMPORTANT FOR MOBILE APPS
+    permission_classes = [AllowAny]
+    authentication_classes = []  # 🚫 No Firebase / Session auth
+
+    # --------------------------------------------------
+    # CREATE / REGISTER PLUGIN CONNECTION
+    # --------------------------------------------------
+    def create(self, request, *args, **kwargs):
+        project_id = request.data.get('project_id')
+
+        if not project_id:
+            return Response(
+                {'error': 'project_id is required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        project = get_object_or_404(Project, id=project_id)
+
+        connection, created = PluginConnection.objects.get_or_create(
+            project=project,
+            defaults={'is_active': True}
+        )
+
+        serializer = self.get_serializer(connection)
+
+        return Response(
+            {
+                'data': serializer.data,
+                'is_first_connection': created,
+                'message': (
+                    'Plugin connected successfully'
+                    if created else
+                    'Plugin already connected'
+                )
+            },
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK
+        )
+
+    # --------------------------------------------------
+    # CHECK CONNECTION STATUS
+    # --------------------------------------------------
+    @action(detail=False, methods=['get'])
+    def check(self, request):
+        project_id = request.query_params.get('project_id')
+
+        if not project_id:
+            return Response(
+                {'error': 'project_id is required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        project = get_object_or_404(Project, id=project_id)
+        connection = PluginConnection.objects.filter(project=project, is_active=True).first()
+
+        if not connection:
+            return Response({
+                'is_connected': False,
+                'project_id': project.id,
+                'message': 'No plugin connection found',
+            })
+
+        # ✅ NEW: Check if credentials are actually present and valid
+        if not connection.site_url or not connection.api_key:
+            return Response({
+                'is_connected': False,
+                'project_id': project.id,
+                'message': 'Plugin connection found but credentials are missing',
+                'has_incomplete_connection': True,
+            })
+
+        connection.last_accessed_at = timezone.now()
+        connection.save(update_fields=['last_accessed_at'])
+
+        return Response({
+            'is_connected': True,
+            'project_id': project.id,
+            'site_url': connection.site_url,
+            'first_connected_at': connection.first_connected_at,
+            'last_accessed_at': connection.last_accessed_at,
+            'is_active': connection.is_active,
+        })
+
+    # --------------------------------------------------
+    # VERIFY WORDPRESS SITE + API KEY
+    # --------------------------------------------------
+    @action(detail=False, methods=['post'])
+    def verify_wordpress(self, request):
+        """
+        POST /api/auto-implementation/plugin-connection/verify_wordpress/
+        {
+            "site_url": "https://example.com",
+            "api_key": "api_key_here"
+        }
+        """
+
+        site_url = request.data.get('site_url', '').strip()
+        api_key = request.data.get('api_key', '').strip()
+
+        if not site_url or not api_key:
+            return Response(
+                {
+                    'is_valid': False,
+                    'error': 'site_url and api_key are required'
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            wp = WordPressService(site_url, api_key)
+            status_result = wp.get_status()
+
+            logger.info(f'✅ WordPress connection verified for {site_url}')
+
+            return Response({
+                'is_valid': True,
+                'message': 'WordPress connection verified successfully',
+                'site_url': site_url,
+                'plugin_status': status_result,
+            })
+
+        except WordPressAPIError as e:
+            logger.warning(f'❌ WordPress verification failed: {e.message}')
+            return Response(
+                {
+                    'is_valid': False,
+                    'error': e.message,
+                    'error_code': e.error_code
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        except Exception as e:
+            logger.error(f'❌ Unexpected error verifying WordPress: {e}')
+            return Response(
+                {
+                    'is_valid': False,
+                    'error': f'Connection failed: {str(e)}'
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    # --------------------------------------------------
+    # SAVE WORDPRESS CREDENTIALS (USED BY FLUTTER)
+    # --------------------------------------------------
+    @action(detail=False, methods=['post'])
+    def save_wordpress_credentials(self, request):
+        """Save WordPress credentials for a project"""
+        try:
+            project_id = request.data.get('project_id')
+            site_url = request.data.get('site_url', '').strip()
+            api_key = request.data.get('api_key', '').strip()
+
+            if not all([project_id, site_url, api_key]):
+                return Response({
+                    'success': False,
+                    'error': 'project_id, site_url and api_key are required'
+                }, status=400)
+
+            project = Project.objects.get(id=project_id)
+            connection, created = PluginConnection.objects.update_or_create(
+                project=project,
+                defaults={'site_url': site_url, 'api_key': api_key, 'is_active': True}
+            )
+
+            logger.info(f"✅ WordPress credentials saved for project {project_id}")
+            return Response({
+                'success': True,
+                'message': 'WordPress credentials saved successfully',
+                'project_id': project_id,
+                'site_url': site_url,
+            }, status=200)
+
+        except Project.DoesNotExist:
+            return Response({'success': False, 'error': 'Project not found'}, status=404)
+        except Exception as e:
+            logger.error(f"Error: {e}")
+            return Response({'success': False, 'error': str(e)}, status=500)
+
+
+            return Response(
+                {
+                    'success': False,
+                    'error': str(e),
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+class ImplementationHistoryViewSet(viewsets.ModelViewSet):
+    queryset = ImplementationHistory.objects.all()
+    serializer_class = ImplementationHistorySerializer
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        project_id = self.request.query_params.get('project_id')
+        page_id = self.request.query_params.get('page_id')
+        endpoint = self.request.query_params.get('endpoint')
+
+        if project_id:
+            qs = qs.filter(project_id=project_id)
+        if page_id:
+            qs = qs.filter(page_id=page_id)
+        if endpoint:
+            qs = qs.filter(endpoint=endpoint)
+
+        return qs
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        history = serializer.save()
+
+        implemented_text = request.data.get('implemented_text')
+        if implemented_text:
+            project = get_object_or_404(Project, id=request.data['project_id'])
+
+            ImplementationTemplate.objects.update_or_create(
+                project=project,
+                endpoint=request.data['endpoint'],
+                source_text=request.data.get('current_text', ''),
+                defaults={
+                    'result_text': implemented_text,
+                    'success_count': F('success_count') + 1,
+                }
+            )
+
+        return Response(serializer.data, status=201)
+
+
+
+class ImplementationTemplateViewSet(viewsets.ModelViewSet):
+    """
+    ViewSet to manage implementation templates.
+    
+    Endpoints:
+    - GET /api/auto-implementation/template/?project_id=123&endpoint=meta
+      Get templates for a project and endpoint
+    
+    - GET /api/auto-implementation/template/{id}/
+      Get specific template
+    """
+    queryset = ImplementationTemplate.objects.all()
+    serializer_class = ImplementationTemplateSerializer
+    
+    def get_queryset(self):
+        """Filter by project_id and/or endpoint"""
+        queryset = super().get_queryset()
+        project_id = self.request.query_params.get('project_id')
+        endpoint = self.request.query_params.get('endpoint')
+        
+        if project_id:
+            queryset = queryset.filter(project_id=project_id)
+        if endpoint:
+            queryset = queryset.filter(endpoint=endpoint)
+        
+        return queryset
+    
+    @action(detail=False, methods=['get'])
+    def by_endpoint(self, request):
+        """Get templates grouped by endpoint for a project"""
+        project_id = request.query_params.get('project_id')
+        
+        if not project_id:
+            return Response(
+                {'error': 'project_id is required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        
+        templates = ImplementationTemplate.objects.filter(
+            project_id=project_id
+        ).order_by('endpoint', '-success_count')
+        
+        # Group by endpoint
+        grouped = {}
+        for template in templates:
+            if template.endpoint not in grouped:
+                grouped[template.endpoint] = []
+            grouped[template.endpoint].append(
+                self.get_serializer(template).data
+            )
+        
+        return Response(grouped)
+
+class SuggestionImplementationViewSet(viewsets.ViewSet):
+    """
+    ViewSet for implementing SEO suggestions directly on WordPress
+    """
+    
+    # ✅ VERY IMPORTANT FOR MOBILE APPS - Allow unauthenticated access
+    permission_classes = [AllowAny]
+    authentication_classes = []  # 🚫 No Firebase / Session auth
+
+    # ------------------------------------------------------------
+    # INTERNAL
+    # ------------------------------------------------------------
+    def _get_wordpress_service(self, project_id: int):
+        project = get_object_or_404(Project, id=project_id)
+        
+        # ✅ NEW: Check if PluginConnection exists before trying to use it
+        try:
+            connection = PluginConnection.objects.get(
+                project=project,
+                is_active=True
+            )
+        except PluginConnection.DoesNotExist:
+            raise WordPressAPIError(
+                message="WordPress plugin not connected for this project. Please set up credentials in the auto implementation page.",
+                error_code="plugin_not_connected"
+            )
+
+        # ✅ Check if credentials are actually present
+        if not connection.site_url or not connection.api_key:
+            raise WordPressAPIError(
+                message="WordPress credentials not fully configured. Please complete the setup in the auto implementation page.",
+                error_code="credentials_incomplete"
+            )
+
+        return WordPressService(connection.site_url, connection.api_key), project
+
+    # ------------------------------------------------------------
+    # HEALTH CHECK - Test WordPress plugin connectivity
+    # ------------------------------------------------------------
+    @action(detail=False, methods=['get'], url_path='plugin-health')
+    def plugin_health(self, request):
+        """
+        GET /api/auto-implementation/suggestion-implementation/plugin-health/?project_id=3
+        Check if WordPress plugin is installed and responding
+        """
+        project_id = request.query_params.get('project_id')
+
+        if not project_id:
+            return Response(
+                {'error': 'project_id is required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            wp, project = self._get_wordpress_service(project_id)
+            
+            # Try to get plugin status
+            try:
+                status_response = wp.get_status()
+                return Response({
+                    'plugin_installed': True,
+                    'plugin_active': True,
+                    'plugin_status': status_response,
+                    'wordpress_url': project.site_url if hasattr(project, 'site_url') else 'N/A',
+                    'rest_api_url': f"{wp.site_url}/wp-json/ai-seo-tool/v1/status"
+                })
+            except WordPressAPIError as e:
+                # Plugin endpoint not responding
+                logger.warning(f"Plugin health check failed for project {project_id}: {e.message}")
+                return Response({
+                    'plugin_installed': False,
+                    'plugin_active': False,
+                    'error': e.message,
+                    'error_code': e.error_code,
+                    'status_code': e.status_code,
+                    'troubleshooting': [
+                        'Check if "AI SEO Tool" plugin is installed in WordPress',
+                        'Verify the plugin is activated in WordPress admin',
+                        'Check if WordPress REST API is accessible',
+                        'Verify the API key is correct'
+                    ]
+                }, status=status.HTTP_200_OK)  # Return 200 even if plugin is not healthy
+        
+        except Exception as e:
+            logger.error(f"Unexpected error in plugin health check: {str(e)}")
+            return Response({
+                'error': str(e),
+                'plugin_installed': False
+            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    # ------------------------------------------------------------
+    # TITLE
+    # ------------------------------------------------------------
+    @action(detail=False, methods=['post'], url_path='implement-title')
+    def implement_title(self, request):
+        project_id = request.data.get('project_id')
+        page_id = request.data.get('page_id')
+        suggestion = request.data.get('suggestion')
+
+        if not all([project_id, page_id, suggestion]):
+            return Response(
+                {'error': 'project_id, page_id and suggestion are required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            wp, project = self._get_wordpress_service(project_id)
+            
+            logger.info(f"🚀 Attempting to update title: post_id={page_id}, new_title='{suggestion[:50]}'")
+            
+            # ✅ Fetch current title BEFORE updating (for rollback)
+            original_title = ''
+            try:
+                from requests import get as requests_get
+                rest_api_url = f"{wp.site_url}/wp-json/wp/v2/pages/{page_id}"
+                page_response = requests_get(rest_api_url, timeout=10)
+                if page_response.status_code == 200:
+                    # Get the title from the REST API response
+                    page_data = page_response.json()
+                    original_title = page_data.get('title', {})
+                    if isinstance(original_title, dict):
+                        original_title = original_title.get('rendered', '')
+                    logger.info(f"📋 Current title fetched: '{original_title}'")
+            except Exception as e:
+                logger.warning(f"⚠️ Could not fetch original title: {str(e)}")
+            
+            # ✅ Try WordPress plugin update first
+            result = wp.update_title(int(page_id), suggestion)
+            
+            logger.info(f"📊 Title update result: {result}")
+
+            
+            # Check if update was successful
+            if not result.get('success', False) and 'error' in result:
+                logger.warning(f"⚠️ Plugin update failed: {result.get('error')}, trying direct REST API...")
+                
+                # ✅ Fallback: Try WordPress REST API directly
+                try:
+                    from requests import post as requests_post
+                    
+                    rest_api_url = f"{wp.site_url}/wp-json/wp/v2/pages/{page_id}"
+                    logger.info(f"📤 Attempting direct REST API update: {rest_api_url}")
+                    
+                    # Update via REST API
+                    api_response = requests_post(
+                        rest_api_url,
+                        json={
+                            'title': suggestion
+                        },
+                        timeout=15
+                    )
+                    
+                    logger.info(f"📊 REST API response status: {api_response.status_code}")
+                    
+                    if api_response.status_code in [200, 201]:
+                        logger.info(f"✅ Direct REST API update succeeded!")
+                        result = {
+                            'success': True,
+                            'post_id': page_id,
+                            'backup_id': None
+                        }
+                    else:
+                        logger.error(f"❌ REST API update failed (status {api_response.status_code}): {api_response.text}")
+                        return Response(
+                            {'success': False, 'error': f'REST API update failed: {api_response.status_code}'},
+                            status=status.HTTP_400_BAD_REQUEST
+                        )
+                except Exception as e:
+                    logger.error(f"❌ Direct REST API fallback failed: {str(e)}")
+                    return Response(
+                        {'success': False, 'error': f'Title update failed: {str(e)}'},
+                        status=status.HTTP_400_BAD_REQUEST
+                    )
+
+            history_data = {
+                'project': project,
+                'page_id': int(page_id),
+                'endpoint': 'title',
+                'suggestion_index': 0,
+                'suggestion_text': suggestion,
+                'current_text': original_title,  # ✅ Store original title for rollback
+                'implemented_text': suggestion,
+                'implementation_status': 'success',
+                'implemented_at': timezone.now()
+            }
+            if 'backup_id' in result and result['backup_id']:
+                history_data['backup_id'] = result.get('backup_id')
+            history = ImplementationHistory.objects.create(**history_data)
+
+            # ✅ ALWAYS use history.id as backup_id for undo functionality
+            backup_id = history.id
+            
+            logger.info(f"✅ Title implementation saved with backup_id: {backup_id}")
+
+            return Response({
+                'success': True,
+                'backup_id': backup_id,
+                'post_url': result.get('post_url'),
+                'history_id': history.id,
+                'project_id': project.id
+            })
+
+        except WordPressAPIError as e:
+            logger.error(f"Title implementation failed: {e.message}")
+            return Response(
+                {'success': False, 'error': e.message, 'error_code': e.error_code},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+    # ------------------------------------------------------------
+    # META DESCRIPTION
+    # ------------------------------------------------------------
+    @action(detail=False, methods=['post'], url_path='implement-meta')
+    def implement_meta(self, request):
+        project_id = request.data.get('project_id')
+        page_id = request.data.get('page_id')
+        suggestion = request.data.get('suggestion')
+
+        if not all([project_id, page_id, suggestion]):
+            return Response(
+                {'error': 'project_id, page_id and suggestion are required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            wp, project = self._get_wordpress_service(project_id)
+            result = wp.update_meta(int(page_id), suggestion)
+
+            history_data = {
+                'project': project,
+                'page_id': int(page_id),
+                'endpoint': 'meta',
+                'suggestion_index': 0,
+                'suggestion_text': suggestion,
+                'current_text': '',
+                'implemented_text': suggestion,
+                'implementation_status': 'success',
+                'implemented_at': timezone.now()
+            }
+            if 'backup_id' in result and result['backup_id']:
+                history_data['backup_id'] = result.get('backup_id')
+            history = ImplementationHistory.objects.create(**history_data)
+
+            # ✅ ALWAYS use history.id as backup_id for undo functionality
+            backup_id = history.id
+            
+            logger.info(f"✅ Meta implementation saved with backup_id: {backup_id}")
+
+            return Response({
+                'success': True,
+                'backup_id': backup_id,
+                'post_url': result.get('post_url'),
+                'history_id': history.id,
+                'project_id': project.id
+            })
+
+        except WordPressAPIError as e:
+            logger.error(f"Meta implementation failed: {e.message}")
+            return Response(
+                {'success': False, 'error': e.message, 'error_code': e.error_code},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+    # ------------------------------------------------------------
+    # H1
+    # ------------------------------------------------------------
+    @action(detail=False, methods=['post'], url_path='implement-h1')
+    def implement_h1(self, request):
+        project_id = request.data.get('project_id')
+        page_id = request.data.get('page_id')
+        suggestion = request.data.get('suggestion')
+
+        if not all([project_id, page_id, suggestion]):
+            return Response(
+                {'error': 'project_id, page_id and suggestion are required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            wp, project = self._get_wordpress_service(project_id)
+            result = wp.update_h1(int(page_id), suggestion)
+
+            history_data = {
+                'project': project,
+                'page_id': int(page_id),
+                'endpoint': 'h1',
+                'suggestion_index': 0,
+                'suggestion_text': suggestion,
+                'current_text': '',
+                'implemented_text': suggestion,
+                'implementation_status': 'success',
+                'implemented_at': timezone.now()
+            }
+            if 'backup_id' in result and result['backup_id']:
+                history_data['backup_id'] = result.get('backup_id')
+            history = ImplementationHistory.objects.create(**history_data)
+
+            # ✅ ALWAYS use history.id as backup_id for undo functionality
+            backup_id = history.id
+            
+            logger.info(f"✅ H1 implementation saved with backup_id: {backup_id}")
+
+            return Response({
+                'success': True,
+                'backup_id': backup_id,
+                'post_url': result.get('post_url'),
+                'history_id': history.id,
+                'project_id': project.id
+            })
+
+        except WordPressAPIError as e:
+            logger.error(f"H1 implementation failed: {e.message}")
+            return Response(
+                {'success': False, 'error': e.message, 'error_code': e.error_code},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+    # ------------------------------------------------------------
+    # HEADING (H2–H6)
+    # ------------------------------------------------------------
+    @action(detail=False, methods=['post'], url_path='implement-heading')
+    def implement_heading(self, request):
+        project_id = request.data.get('project_id')
+        page_id = request.data.get('page_id')
+        tag = request.data.get('tag', 'h2')
+        find = request.data.get('find')
+        replace = request.data.get('replace')
+
+        if not all([project_id, page_id, find, replace]):
+            return Response(
+                {'error': 'project_id, page_id, find and replace are required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            wp, project = self._get_wordpress_service(project_id)
+            
+            # ✅ Try heading replacement with multiple strategies
+            logger.info(f"🚀 Attempting to replace {tag} heading: '{find[:50]}' → '{replace[:50]}'")
+            result = wp.replace_heading(int(page_id), tag, find, replace)
+            
+            logger.info(f"📊 First attempt result: replaced_count={result.get('replaced_count', 0)}")
+            
+            # ✅ If replaced_count is 0, try alternative strategies
+            if result.get('replaced_count', 0) == 0:
+                logger.info(f"⚠️ First attempt failed, trying alternative strategies...")
+                
+                # Strategy 1: Fetch page and extract exact heading HTML (including Elementor classes)
+                try:
+                    from requests import get as requests_get
+                    from bs4 import BeautifulSoup
+                    import re
+                    
+                    logger.info(f"🔄 Strategy 1: Fetching page to extract exact heading HTML...")
+                    page_content_response = requests_get(
+                        f"{wp.site_url}/?p={page_id}",
+                        timeout=10
+                    )
+                    
+                    if page_content_response.status_code == 200:
+                        page_html = page_content_response.text
+                        soup = BeautifulSoup(page_html, 'html.parser')
+                        headings = soup.find_all(tag)
+                        
+                        logger.info(f"📋 Found {len(headings)} {tag} tags on page")
+                        
+                        # Find heading with matching text
+                        for i, heading in enumerate(headings):
+                            heading_text = heading.get_text(strip=True)
+                            logger.info(f"   [{i}] Checking heading: '{heading_text[:50]}'")
+                            
+                            if heading_text == find.strip():
+                                # Found exact match! Get the full HTML
+                                heading_html = str(heading)
+                                logger.info(f"✅ Found exact match! HTML: {heading_html[:150]}")
+                                
+                                # Replace using exact HTML
+                                result_strategy1 = wp.replace_heading(int(page_id), tag, heading_html, replace)
+                                
+                                if result_strategy1.get('replaced_count', 0) > 0:
+                                    logger.info(f"✅ Strategy 1 SUCCESS! Replaced {result_strategy1.get('replaced_count')} occurrence(s)")
+                                    result = result_strategy1
+                                    break
+                                else:
+                                    logger.info(f"⚠️ Exact HTML match failed, trying with tag wrapper...")
+                                    # Try wrapping the HTML in the tag
+                                    wrapped_html = f"<{tag}>{heading.decode_contents()}</{tag}>"
+                                    result_wrapped = wp.replace_heading(int(page_id), tag, wrapped_html, replace)
+                                    if result_wrapped.get('replaced_count', 0) > 0:
+                                        logger.info(f"✅ Wrapped HTML succeeded!")
+                                        result = result_wrapped
+                                        break
+                                    
+                    else:
+                        logger.warning(f"⚠️ Could not fetch page (status {page_content_response.status_code})")
+                        
+                except Exception as e:
+                    logger.warning(f"⚠️ Strategy 1 failed: {str(e)}")
+                
+                # Strategy 2: Try with trimmed text
+                if result.get('replaced_count', 0) == 0:
+                    find_trimmed = find.strip()
+                    if find_trimmed != find and len(find_trimmed) > 2:
+                        logger.info(f"🔄 Strategy 2: Trying with trimmed text: '{find_trimmed}'")
+                        result_strategy2 = wp.replace_heading(int(page_id), tag, find_trimmed, replace)
+                        
+                        if result_strategy2.get('replaced_count', 0) > 0:
+                            logger.info(f"✅ Strategy 2 SUCCESS!")
+                            result = result_strategy2
+                
+                # Strategy 3: Try with partial text match (first N words)
+                if result.get('replaced_count', 0) == 0:
+                    words = find.strip().split()
+                    if len(words) > 1:
+                        find_partial = ' '.join(words[:min(3, len(words))])  # First 1-3 words
+                        if find_partial != find:
+                            logger.info(f"🔄 Strategy 3: Trying with partial text: '{find_partial}'")
+                            result_strategy3 = wp.replace_heading(int(page_id), tag, find_partial, replace)
+                            
+                            if result_strategy3.get('replaced_count', 0) > 0:
+                                logger.info(f"✅ Strategy 3 SUCCESS!")
+                                result = result_strategy3
+                
+                if result.get('replaced_count', 0) == 0:
+                    logger.warning(f"❌ All plugin strategies failed, attempting WordPress REST API direct update...")
+                    
+                    # Strategy 4: Use WordPress REST API directly to update page content
+                    try:
+                        from requests import get as requests_get, post as requests_post
+                        from bs4 import BeautifulSoup
+                        
+                        logger.info(f"🔄 Strategy 4: Direct WordPress REST API update")
+                        
+                        # Get current page content
+                        rest_api_url = f"{wp.site_url}/wp-json/wp/v2/pages/{page_id}"
+                        logger.info(f"📍 Fetching page via REST API: {rest_api_url}")
+                        
+                        page_response = requests_get(rest_api_url, timeout=10)
+                        if page_response.status_code == 200:
+                            page_data = page_response.json()
+                            current_content = page_data.get('content', {}).get('rendered', '')
+                            
+                            if current_content:
+                                logger.info(f"📝 Current content length: {len(current_content)} chars")
+                                
+                                # Parse and find the heading
+                                soup = BeautifulSoup(current_content, 'html.parser')
+                                headings = soup.find_all(tag)
+                                
+                                updated_content = current_content
+                                replaced = False
+                                
+                                for heading in headings:
+                                    heading_text = heading.get_text(strip=True)
+                                    if heading_text == find.strip():
+                                        # Found the heading, replace it
+                                        heading_html = str(heading)
+                                        new_heading_html = heading_html.replace(find, replace)
+                                        
+                                        updated_content = updated_content.replace(heading_html, new_heading_html)
+                                        logger.info(f"✅ Found and replaced heading in content")
+                                        replaced = True
+                                        break
+                                
+                                if replaced:
+                                    # Update the page with new content via REST API
+                                    logger.info(f"📤 Updating page content via REST API...")
+                                    
+                                    # Get WordPress nonce if possible (may need authentication)
+                                    update_response = requests_post(
+                                        rest_api_url,
+                                        json={'content': updated_content},
+                                        headers={'Content-Type': 'application/json'},
+                                        timeout=10,
+                                        auth=None  # May require proper auth
+                                    )
+                                    
+                                    if update_response.status_code in [200, 201]:
+                                        logger.info(f"✅ Strategy 4 SUCCESS! Page updated via REST API")
+                                        result['replaced_count'] = 1
+                                        result['success'] = True
+                                    else:
+                                        logger.warning(f"⚠️ REST API update failed (status {update_response.status_code})")
+                                else:
+                                    logger.warning(f"⚠️ Heading not found in fetched content")
+                            else:
+                                logger.warning(f"⚠️ Page content is empty")
+                        else:
+                            logger.warning(f"⚠️ Could not fetch page via REST API (status {page_response.status_code})")
+                            
+                    except Exception as e:
+                        logger.warning(f"⚠️ Strategy 4 failed: {str(e)}")
+                    
+                    if result.get('replaced_count', 0) == 0:
+                        logger.error(f"❌ UNABLE TO UPDATE HEADING: All strategies exhausted for '{find[:50]}'")
+                        logger.error(f"ℹ️  Possible causes:")
+                        logger.error(f"   1. Heading text may not match exactly (check for extra spaces, special chars)")
+                        logger.error(f"   2. Heading may be in a page builder widget (Elementor, Gutenberg, etc.) that prevents text replacement")
+                        logger.error(f"   3. WordPress theme may have custom rendering that prevents find/replace")
+                        logger.error(f"📊 Debug info: find_length={len(find)}, find_text='{find[:50]}'")
+
+            # ✅ Create history record and backup ID (for undo functionality)
+            history_data = {
+                'project': project,
+                'page_id': int(page_id),
+                'endpoint': 'heading',
+                'suggestion_index': 0,
+                'suggestion_text': f'{tag}: {find[:50]} → {replace[:50]}',
+                'current_text': find,
+                'implemented_text': replace,
+                'implementation_status': 'success' if result.get('replaced_count', 0) > 0 else 'partial',
+                'implemented_at': timezone.now()
+            }
+            if 'backup_id' in result and result['backup_id']:
+                history_data['backup_id'] = result.get('backup_id')
+            history = ImplementationHistory.objects.create(**history_data)
+
+            # ✅ Use history ID as backup_id if WordPress didn't return one
+            backup_id = result.get('backup_id') or history.id
+            
+            logger.info(f"✅ Heading implementation saved with backup_id: {backup_id}")
+
+            return Response({
+                'success': True,
+                'backup_id': backup_id,
+                'replaced_count': result.get('replaced_count', 1),
+                'history_id': history.id,
+                'project_id': project.id
+            })
+
+        except WordPressAPIError as e:
+            logger.error(f"Heading implementation failed: {e.message}")
+            return Response(
+                {'success': False, 'error': e.message, 'error_code': e.error_code},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+    # ------------------------------------------------------------
+    # PARAGRAPH
+    # ------------------------------------------------------------
+    @action(detail=False, methods=['post'], url_path='implement-paragraph')
+    def implement_paragraph(self, request):
+        project_id = request.data.get('project_id')
+        page_id = request.data.get('page_id')
+        find = request.data.get('find')
+        replace = request.data.get('replace')
+
+        logger.info(f"Paragraph implementation requested: project_id={project_id}, page_id={page_id}, find_length={len(find or '')}, replace_length={len(replace or '')}")
+
+        if not all([project_id, page_id, find, replace]):
+            logger.warning(f"Missing required parameters: project_id={project_id}, page_id={page_id}, find={bool(find)}, replace={bool(replace)}")
+            return Response(
+                {'error': 'project_id, page_id, find and replace are required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            wp, project = self._get_wordpress_service(project_id)
+            logger.info(f"🚀 Attempting to replace paragraph: find_text='{find[:50]}' → replace_html='{replace[:50]}'")
+            
+            # ✅ Step 1: Try finding as plain text, but replace may contain HTML
+            # Strip the find text since WordPress search is flexible with whitespace
+            find_text = find.strip()
+            
+            # Ensure replace has proper HTML formatting if it doesn't already
+            replace_text = replace
+            if replace and not replace.startswith('<'):
+                # If replace doesn't start with HTML, wrap it in <p> tags
+                replace_text = f"<p>{replace}</p>"
+                logger.info(f"📝 Wrapped replace text in <p> tags: {replace_text[:50]}")
+            
+            logger.info(f"📊 Searching for plain text: '{find_text[:50]}'")
+            result = wp.replace_paragraph(int(page_id), find_text, replace_text)
+            
+            logger.info(f"📊 First attempt result: replaced_count={result.get('replaced_count', 0)}")
+            
+            # ✅ If replaced_count is 0, try alternative strategies
+            if result.get('replaced_count', 0) == 0:
+                logger.info(f"⚠️ First attempt failed, trying alternative strategies...")
+                
+                # Strategy 1: Try with entire paragraph text as-is (no trim)
+                if len(find) != len(find_text):
+                    logger.info(f"🔄 Strategy 1: Trying with original text (not trimmed): '{find[:50]}'")
+                    result_strategy1 = wp.replace_paragraph(int(page_id), find, replace_text)
+                    
+                    if result_strategy1.get('replaced_count', 0) > 0:
+                        logger.info(f"✅ Strategy 1 SUCCESS!")
+                        result = result_strategy1
+                
+                # Strategy 2: Fetch page and extract exact paragraph HTML by matching plain text
+                if result.get('replaced_count', 0) == 0:
+                    try:
+                        from requests import get as requests_get
+                        from bs4 import BeautifulSoup
+                        
+                        logger.info(f"🔄 Strategy 2: Fetching page to find paragraph by plain text match...")
+                        page_content_response = requests_get(
+                            f"{wp.site_url}/?p={page_id}",
+                            timeout=10
+                        )
+                        
+                        if page_content_response.status_code == 200:
+                            page_html = page_content_response.text
+                            soup = BeautifulSoup(page_html, 'html.parser')
+                            paragraphs = soup.find_all('p')
+                            
+                            logger.info(f"📋 Found {len(paragraphs)} <p> tags on page")
+                            
+                            # Find paragraph with matching plain text
+                            for i, para in enumerate(paragraphs):
+                                para_text = para.get_text(strip=True)
+                                
+                                # Check if plain text matches (exact or partial)
+                                if para_text == find_text or find_text in para_text:
+                                    logger.info(f"   ✅ [{i}] Found matching paragraph: '{para_text[:50]}'")
+                                    
+                                    # Get the exact HTML with all formatting
+                                    para_html = str(para)
+                                    logger.info(f"   📝 Original HTML: {para_html[:100]}")
+                                    
+                                    # Replace the entire HTML with our new HTML
+                                    result_strategy2 = wp.replace_paragraph(int(page_id), para_html, replace_text)
+                                    
+                                    if result_strategy2.get('replaced_count', 0) > 0:
+                                        logger.info(f"✅ Strategy 2 SUCCESS! Replaced using exact HTML match")
+                                        result = result_strategy2
+                                        break
+                                    else:
+                                        # Try replacing just the inner text
+                                        logger.info(f"   ℹ️ Exact HTML match didn't work, trying inner content replacement...")
+                                        inner_content = para.decode_contents()
+                                        result_inner = wp.replace_paragraph(int(page_id), inner_content, replace)
+                                        if result_inner.get('replaced_count', 0) > 0:
+                                            logger.info(f"✅ Inner content replacement SUCCESS!")
+                                            result = result_inner
+                                            break
+                                        
+                        else:
+                            logger.warning(f"⚠️ Could not fetch page (status {page_content_response.status_code})")
+                            
+                    except Exception as e:
+                        logger.warning(f"⚠️ Strategy 2 failed: {str(e)}")
+                
+                # Strategy 3: Try partial text match (first 50 characters)
+                if result.get('replaced_count', 0) == 0 and len(find_text) > 50:
+                    find_partial = find_text[:50]
+                    logger.info(f"🔄 Strategy 3: Trying with partial text (first 50 chars): '{find_partial}'")
+                    result_strategy3 = wp.replace_paragraph(int(page_id), find_partial, replace_text)
+                    
+                    if result_strategy3.get('replaced_count', 0) > 0:
+                        logger.info(f"✅ Strategy 3 SUCCESS!")
+                        result = result_strategy3
+                
+                # Strategy 4: Try first sentence only
+                if result.get('replaced_count', 0) == 0:
+                    sentences = find_text.split('.')
+                    if len(sentences) > 1:
+                        find_first_sentence = sentences[0].strip() + '.'
+                        if len(find_first_sentence) > 5:
+                            logger.info(f"🔄 Strategy 4: Trying with first sentence: '{find_first_sentence[:50]}'")
+                            result_strategy4 = wp.replace_paragraph(int(page_id), find_first_sentence, replace_text)
+                            
+                            if result_strategy4.get('replaced_count', 0) > 0:
+                                logger.info(f"✅ Strategy 4 SUCCESS!")
+                                result = result_strategy4
+                
+                if result.get('replaced_count', 0) == 0:
+                    logger.error(f"❌ UNABLE TO UPDATE PARAGRAPH: All strategies exhausted")
+                    logger.error(f"ℹ️  Possible causes:")
+                    logger.error(f"   1. Plain text may not match exactly (check for extra spaces, special chars, line breaks)")
+                    logger.error(f"   2. Paragraph may be in a page builder widget (Elementor, Gutenberg, etc.)")
+                    logger.error(f"   3. WordPress find/replace may have limitations with this text")
+                    logger.error(f"📊 Debug info: find_length={len(find_text)}, find_text='{find_text[:100]}'")
+
+            logger.info(f"✅ Replace attempt completed: replaced_count={result.get('replaced_count', 0)}")
+
+            # Create history record
+            history_data = {
+                'project': project,
+                'page_id': int(page_id),
+                'endpoint': 'content',
+                'suggestion_index': 0,
+                'suggestion_text': 'Paragraph update',
+                'current_text': find,
+                'implemented_text': replace,
+                'implementation_status': 'success' if result.get('replaced_count', 0) > 0 else 'partial',
+                'implemented_at': timezone.now()
+            }
+            
+            # Add backup_id if available from WordPress
+            if 'backup_id' in result and result['backup_id']:
+                history_data['backup_id'] = result.get('backup_id')
+            
+            history = ImplementationHistory.objects.create(**history_data)
+
+            # ✅ Use history ID as backup_id if WordPress didn't return one
+            backup_id = result.get('backup_id') or history.id
+            
+            logger.info(f"✅ Paragraph implementation saved with backup_id: {backup_id}")
+
+            return Response({
+                'success': True,
+                'backup_id': backup_id,
+                'replaced_count': result.get('replaced_count', 1),
+                'history_id': history.id,
+                'project_id': project.id
+            })
+
+        except WordPressAPIError as e:
+            logger.error(f"Paragraph implementation failed - WordPress API error: status_code={e.status_code}, error_code={e.error_code}, message={e.message}")
+            return Response(
+                {'success': False, 'error': e.message, 'error_code': e.error_code},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        except Exception as e:
+            logger.error(f"Unexpected error in paragraph implementation: {str(e)}", exc_info=True)
+            return Response(
+                {'success': False, 'error': f'Unexpected error: {str(e)}'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+    # ------------------------------------------------------------
+    # ROLLBACK
+    # ------------------------------------------------------------
+    @action(detail=False, methods=['post'], url_path='rollback')
+    def rollback_implementation(self, request):
+        project_id = request.data.get('project_id')
+        backup_id = request.data.get('backup_id')
+
+        if not project_id or not backup_id:
+            return Response(
+                {'error': 'project_id and backup_id are required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            wp, project = self._get_wordpress_service(project_id)
+            
+            # ✅ Get the history record to find out what was changed
+            logger.info(f"🔄 Rolling back implementation: backup_id={backup_id}")
+            history = ImplementationHistory.objects.filter(id=int(backup_id), project=project).first()
+            
+            if not history:
+                logger.error(f"❌ History record not found: backup_id={backup_id}")
+                return Response(
+                    {'success': False, 'error': 'Backup record not found'},
+                    status=status.HTTP_404_NOT_FOUND
+                )
+            
+            logger.info(f"📋 Found history record: endpoint={history.endpoint}, page_id={history.page_id}")
+            logger.info(f"   Original text: {history.current_text[:100]}")
+            logger.info(f"   Implemented text: {history.implemented_text[:100]}")
+            
+            # ✅ Perform rollback based on endpoint type
+            page_id = history.page_id
+            original_text = history.current_text
+            implemented_text = history.implemented_text
+            endpoint = history.endpoint
+            
+            rollback_success = False
+            
+            if endpoint == 'meta':
+                # ✅ Try WordPress plugin rollback first
+                try:
+                    result = wp.rollback(int(backup_id))
+                    logger.info(f"✅ WordPress plugin rollback succeeded")
+                    rollback_success = True
+                except Exception as e:
+                    logger.warning(f"⚠️ WordPress plugin rollback failed, trying manual rollback...")
+            
+            elif endpoint in ['heading', 'headings', 'content']:
+                # ✅ Manual rollback: replace implemented_text back to original_text
+                logger.info(f"🔄 Performing manual rollback for {endpoint}...")
+                
+                if endpoint in ['heading', 'headings']:
+                    # Rollback heading: replace the new heading back to original
+                    logger.info(f"   Replacing heading: '{implemented_text[:50]}' → '{original_text[:50]}'")
+                    result = wp.replace_heading(page_id, 'h2', implemented_text, original_text)
+                    
+                    if result.get('replaced_count', 0) > 0:
+                        logger.info(f"✅ Heading rollback succeeded! Replaced {result.get('replaced_count')} occurrence(s)")
+                        rollback_success = True
+                    else:
+                        # Try alternative heading tags
+                        for tag in ['h1', 'h3', 'h4', 'h5', 'h6']:
+                            logger.info(f"   Trying tag: {tag}")
+                            result = wp.replace_heading(page_id, tag, implemented_text, original_text)
+                            if result.get('replaced_count', 0) > 0:
+                                logger.info(f"✅ Rollback succeeded with tag {tag}!")
+                                rollback_success = True
+                                break
+                
+                elif endpoint == 'content':
+                    # Rollback paragraph: replace the new paragraph back to original
+                    logger.info(f"   Replacing paragraph: '{implemented_text[:50]}' → '{original_text[:50]}'")
+                    
+                    # ✅ Strategy 1: Try direct replacement
+                    result = wp.replace_paragraph(page_id, implemented_text, original_text)
+                    
+                    if result.get('replaced_count', 0) > 0:
+                        logger.info(f"✅ Paragraph rollback succeeded! Replaced {result.get('replaced_count')} occurrence(s)")
+                        rollback_success = True
+                    else:
+                        # ✅ Strategy 2: Strip HTML tags from implemented_text and try again
+                        logger.info(f"⚠️ Direct replacement failed, trying without HTML tags...")
+                        from bs4 import BeautifulSoup
+                        
+                        # Extract plain text from HTML
+                        impl_soup = BeautifulSoup(implemented_text, 'html.parser')
+                        impl_plain = impl_soup.get_text(strip=True)
+                        
+                        logger.info(f"   Trying plain text: '{impl_plain[:50]}' → '{original_text[:50]}'")
+                        result = wp.replace_paragraph(page_id, impl_plain, original_text)
+                        
+                        if result.get('replaced_count', 0) > 0:
+                            logger.info(f"✅ Paragraph rollback succeeded with plain text extraction!")
+                            rollback_success = True
+                        else:
+                            # ✅ Strategy 3: Try matching just the first part of the text
+                            logger.info(f"⚠️ Plain text replacement failed, trying partial match...")
+                            
+                            # Use the original_text to find what was there, then replace with it
+                            # This handles cases where the implemented_text might be longer or formatted differently
+                            if len(impl_plain) > 50:
+                                impl_partial = impl_plain[:50]
+                                logger.info(f"   Trying partial: '{impl_partial}' → original full text")
+                                result = wp.replace_paragraph(page_id, impl_partial, original_text)
+                                
+                                if result.get('replaced_count', 0) > 0:
+                                    logger.info(f"✅ Paragraph rollback succeeded with partial match!")
+                                    rollback_success = True
+                            
+                            # ✅ Strategy 4: Try matching the first sentence
+                            if not rollback_success:
+                                logger.info(f"⚠️ Partial match failed, trying first sentence...")
+                                sentences = impl_plain.split('.')
+                                if len(sentences) > 1:
+                                    first_sentence = sentences[0].strip() + '.'
+                                    if len(first_sentence) > 5:
+                                        logger.info(f"   Trying first sentence: '{first_sentence[:50]}' → original full text")
+                                        result = wp.replace_paragraph(page_id, first_sentence, original_text)
+                                        
+                                        if result.get('replaced_count', 0) > 0:
+                                            logger.info(f"✅ Paragraph rollback succeeded with first sentence match!")
+                                            rollback_success = True
+            
+            elif endpoint == 'h1':
+                # ✅ Try WordPress plugin rollback first
+                try:
+                    result = wp.rollback(int(backup_id))
+                    logger.info(f"✅ WordPress plugin rollback succeeded for H1")
+                    rollback_success = True
+                except Exception as e:
+                    logger.warning(f"⚠️ WordPress plugin rollback failed for H1")
+            
+            elif endpoint == 'title':
+                # ✅ Try WordPress plugin rollback first
+                try:
+                    result = wp.rollback(int(backup_id))
+                    logger.info(f"✅ WordPress plugin rollback succeeded for title")
+                    rollback_success = True
+                except Exception as e:
+                    logger.warning(f"⚠️ WordPress plugin rollback failed for title, trying manual rollback...")
+                    
+                    # Manual rollback: Use WordPress service to update title back to original
+                    if original_text:
+                        try:
+                            logger.info(f"🔄 Manual rollback for title: restoring to '{original_text[:50]}'")
+                            logger.info(f"📤 Updating title via WordPress plugin: page_id={page_id}")
+                            
+                            # Use WordPress service's authenticated update_title method
+                            result = wp.update_title(page_id, original_text)
+                            
+                            logger.info(f"📊 WordPress plugin response: {result}")
+                            
+                            if result.get('success', False) or result.get('message'):
+                                logger.info(f"✅ Title rollback succeeded via WordPress plugin!")
+                                rollback_success = True
+                            else:
+                                logger.error(f"❌ WordPress plugin title update failed: {result.get('error', 'Unknown error')}")
+                        except Exception as e:
+                            logger.error(f"❌ Manual title rollback failed: {str(e)}")
+                    else:
+                        logger.warning(f"⚠️ No original_text stored, cannot rollback title")
+
+            
+            # ✅ Mark as rolled back in history
+            if rollback_success:
+                history.implementation_status = 'rolled_back'
+                history.save()
+                logger.info(f"✅ Successfully rolled back implementation (backup_id={backup_id})")
+                
+                return Response({
+                    'success': True,
+                    'page_id': page_id,
+                    'endpoint': endpoint,
+                    'original_text': original_text,
+                    'project_id': project.id
+                })
+            else:
+                logger.error(f"❌ Rollback failed: unable to restore original text")
+                return Response(
+                    {'success': False, 'error': 'Unable to rollback implementation'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+        except WordPressAPIError as e:
+            logger.error(f"Rollback failed: {e.message}")
+            return Response(
+                {'success': False, 'error': e.message, 'error_code': e.error_code},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        except Exception as e:
+            logger.error(f"Unexpected error during rollback: {str(e)}", exc_info=True)
+            return Response(
+                {'success': False, 'error': f'Unexpected error: {str(e)}'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+    # ------------------------------------------------------------
+    # RESOLVE URL (Convert URL to post_id for plugin)
+    # ------------------------------------------------------------
+    @action(detail=False, methods=['get'], url_path='resolve-url')
+    def resolve_url(self, request):
+        """
+        GET /api/auto-implementation/suggestion-implementation/resolve-url/?project_id=123&url=https://example.com/page
+        
+        Resolves a WordPress page URL to its post_id using the AI SEO Tool plugin.
+        Useful for identifying which page a URL points to on WordPress.
+        
+        Returns:
+        {
+            "success": true,
+            "post_id": 42,
+            "post_title": "Page Title",
+            "post_type": "page",
+            "permalink": "https://example.com/page"
+        }
+        """
+        project_id = request.query_params.get('project_id')
+        url = request.query_params.get('url')
+
+        if not project_id or not url:
+            return Response(
+                {'error': 'project_id and url are required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            wp, project = self._get_wordpress_service(int(project_id))
+            resolved = wp.resolve_url(url)
+
+            logger.info(f"✅ URL resolved: {url} → post_id={resolved.post_id}")
+
+            return Response({
+                'success': True,
+                'post_id': resolved.post_id,
+                'post_title': resolved.post_title,
+                'post_type': resolved.post_type,
+                'permalink': resolved.permalink,
+                'project_id': project.id
+            })
+
+        except WordPressAPIError as e:
+            # ✅ NEW: Differentiate between connection and URL resolution errors
+            if e.error_code in ['plugin_not_connected', 'credentials_incomplete', 'credentials_missing']:
+                logger.warning(f"❌ Plugin not connected or incomplete: {e.message}")
+                return Response(
+                    {'success': False, 'error': e.message, 'error_code': e.error_code},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+            else:
+                logger.warning(f"❌ URL resolution failed: {e.message}")
+                return Response(
+                    {'success': False, 'error': e.message, 'error_code': e.error_code},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+        except Exception as e:
+            logger.error(f"❌ Unexpected error resolving URL: {e}")
+            return Response(
+                {'success': False, 'error': f'Error resolving URL: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
+
+    @action(detail=False, methods=['get'], url_path='get-page-paragraphs')
+    def get_page_paragraphs(self, request):
+        """
+        GET /api/auto-implementation/suggestion-implementation/get-page-paragraphs/?project_id=123&post_id=42
+        
+        Fetches all paragraphs from a WordPress page for debugging/matching purposes.
+        This helps verify that paragraph text we're trying to replace actually exists on the page.
+        
+        Returns:
+        {
+            "success": true,
+            "post_id": 42,
+            "paragraphs": [
+                {"index": 0, "text": "First paragraph text..."},
+                {"index": 1, "text": "Second paragraph text..."}
+            ]
+        }
+        """
+        project_id = request.query_params.get('project_id')
+        post_id = request.query_params.get('post_id')
+
+        if not project_id or not post_id:
+            return Response(
+                {'error': 'project_id and post_id are required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            wp, project = self._get_wordpress_service(int(project_id))
+            paragraphs = wp.get_paragraphs(int(post_id))
+            
+            logger.info(f"✅ Fetched {len(paragraphs)} paragraphs from post_id={post_id}")
+
+            return Response({
+                'success': True,
+                'post_id': int(post_id),
+                'paragraphs': paragraphs
+            })
+
+        except WordPressAPIError as e:
+            logger.warning(f"❌ Failed to fetch paragraphs: {e.message}")
+            return Response(
+                {'success': False, 'error': e.message, 'error_code': e.error_code},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        except Exception as e:
+            logger.error(f"❌ Unexpected error resolving URL: {e}")
+            return Response(
+                {'success': False, 'error': f'Error resolving URL: {str(e)}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR
+            )
